@@ -238,6 +238,9 @@ fn label_for(node: &CstNode) -> String {
             }
         }
         "media_statement" => {
+            if let Some(prelude) = node.text.as_deref().filter(|t| !t.is_empty()) {
+                return prelude.to_string();
+            }
             for child in &node.children {
                 if matches!(
                     child.node_type.as_str(),
@@ -311,24 +314,170 @@ fn selector_text(node: &CstNode) -> String {
     }
 }
 
+/// Strict conversion: a node is kept only when its type is semantic; a non-semantic node
+/// (a `block`, a property value, ...) is not converted. Declarations and nested rules under
+/// a rule set's `block` are reconstructed from source by the host's style enrichment, which
+/// lists every item under the enclosing rule set / mixin / function FLAT and gives
+/// `@include` only its mixin name. Arguments are not recoverable that way, so
+/// `include_statement`s are harvested from inside non-semantic subtrees and kept, flat,
+/// under the nearest kept ancestor, the same place the host puts the items it rebuilds,
+/// so it recognises them and does not add a second, argument-less copy (scss-parser#4).
 fn convert(
     node: &CstNode,
     id_prefix: &str,
     memo: &mut std::collections::HashMap<usize, String>,
 ) -> Option<SemanticNode> {
-    convert_semantic_strict(
-        node,
-        id_prefix,
-        memo,
-        &|t| TRIVIA.contains(&t),
-        &is_semantic,
-        &label_for,
+    if TRIVIA.contains(&node.node_type.as_str()) || !is_semantic(&node.node_type) {
+        return None;
+    }
+    let mut children = Vec::new();
+    for (i, child) in node.children.iter().enumerate() {
+        let id = format!("{}.{}", id_prefix, i);
+        if node.node_type == "include_statement" {
+            if child.node_type == "arguments" {
+                include_arguments(child, &id, &mut children);
+            }
+            // A content block's includes are harvested by the enclosing statement.
+            continue;
+        }
+        match convert(child, &id, memo) {
+            Some(converted) => {
+                children.push(converted);
+                if child.node_type == "include_statement" {
+                    // Its content block's includes become its siblings.
+                    harvest_includes(child, &id, memo, &mut children);
+                }
+            }
+            None => harvest_includes(child, &id, memo, &mut children),
+        }
+    }
+    let hash = structural_hash_with_memo(node, memo);
+    Some(
+        SemanticNodeBuilder::new(
+            id_prefix,
+            &node.node_type,
+            label_for(node),
+            node.start_line,
+            node.start_col,
+            node.end_line,
+            node.end_col,
+            hash,
+        )
+        .children(children)
+        .build(),
     )
 }
 
+/// Every `include_statement` below a node that was not converted (trivia excepted),
+/// including those nested in other includes' content blocks, in source order.
+fn harvest_includes(
+    node: &CstNode,
+    id_prefix: &str,
+    memo: &mut std::collections::HashMap<usize, String>,
+    out: &mut Vec<SemanticNode>,
+) {
+    if TRIVIA.contains(&node.node_type.as_str()) {
+        return;
+    }
+    for (i, child) in node.children.iter().enumerate() {
+        let id = format!("{}.{}", id_prefix, i);
+        if child.node_type == "include_statement" {
+            if let Some(converted) = convert(child, &id, memo) {
+                out.push(converted);
+            }
+        }
+        harvest_includes(child, &id, memo, out);
+    }
+}
 
+/// An `@include` argument as a leaf: `$name: value` for a keyword argument, else the value.
+/// The value is its source text with whitespace runs collapsed (whitespace can separate
+/// list items in Sass, so it is kept, not dropped); the label is also what the leaf hashes,
+/// so `1px + 2px` -> `1px + 3px` changes both. Its text comes from `attach_source_text`.
+fn include_arguments(arguments: &CstNode, id_prefix: &str, out: &mut Vec<SemanticNode>) {
+    for (i, argument) in arguments.children.iter().enumerate() {
+        if argument.node_type != "argument" {
+            continue;
+        }
+        out.push(
+            SemanticNodeBuilder::new(
+                format!("{}.{}", id_prefix, i),
+                "argument",
+                argument.text_or_empty(),
+                argument.start_line,
+                argument.start_col,
+                argument.end_line,
+                argument.end_col,
+                "",
+            )
+            .build(),
+        );
+    }
+}
 
-use intentumdiff_plugin_sdk::ts_convert::{convert_semantic_strict, node_to_cst};
+fn compact_ws(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn line_starts(source: &str) -> Vec<usize> {
+    std::iter::once(0)
+        .chain(source.match_indices('\n').map(|(i, _)| i + 1))
+        .collect()
+}
+
+/// The source text between two CST positions (0-based row, byte column).
+fn span_text<'a>(
+    source: &'a str,
+    starts: &[usize],
+    (start_line, start_col): (u32, u32),
+    (end_line, end_col): (u32, u32),
+) -> Option<&'a str> {
+    let start = starts.get(start_line as usize)? + start_col as usize;
+    let end = starts.get(end_line as usize)? + end_col as usize;
+    source.get(start..end)
+}
+
+/// Text the named-only CST cannot carry: an include argument's value lives in unnamed
+/// tokens and in non-leaf literals (`integer_value(unit)`) whose digits never reach the
+/// CST, and a media query's prelude is spread over query nodes. Both are read from source
+/// here (scss-parser#4).
+fn attach_source_text(node: &mut CstNode, source: &str, starts: &[usize]) {
+    if node.node_type == "include_statement" {
+        for arguments in node.children.iter_mut().filter(|c| c.node_type == "arguments") {
+            for argument in arguments.children.iter_mut().filter(|c| c.node_type == "argument") {
+                let end = (argument.end_line, argument.end_col);
+                let named = argument.children.len() > 1 && argument.children[0].node_type == "variable";
+                let text = if named {
+                    let name = argument.children[0].text_or_empty().to_string();
+                    let value = &argument.children[1];
+                    span_text(source, starts, (value.start_line, value.start_col), end)
+                        .map(|value| format!("{}: {}", name, compact_ws(value)))
+                } else {
+                    span_text(source, starts, (argument.start_line, argument.start_col), end)
+                        .map(compact_ws)
+                };
+                argument.text = text;
+            }
+        }
+    }
+    if node.node_type == "media_statement" {
+        // `@media <prelude> {`: the at-keyword is 6 bytes in any letter case.
+        if let Some(block) = node.children.iter().find(|c| c.node_type == "block") {
+            node.text = span_text(
+                source,
+                starts,
+                (node.start_line, node.start_col + 6),
+                (block.start_line, block.start_col),
+            )
+            .map(compact_ws);
+        }
+    }
+    for child in &mut node.children {
+        attach_source_text(child, source, starts);
+    }
+}
+
+use intentumdiff_plugin_sdk::ts_convert::node_to_cst;
 
 fn parse_source(source: &str) -> Result<CstNode, String> {
     let mut parser = tree_sitter::Parser::new();
@@ -339,7 +488,9 @@ fn parse_source(source: &str) -> Result<CstNode, String> {
     let tree = parser
         .parse(source, None)
         .ok_or_else(|| "Parse failed".to_string())?;
-    Ok(node_to_cst(tree.root_node(), source.as_bytes()))
+    let mut cst = node_to_cst(tree.root_node(), source.as_bytes());
+    attach_source_text(&mut cst, source, &line_starts(source));
+    Ok(cst)
 }
 
 fn process_impl(source: &str) -> String {
@@ -409,6 +560,7 @@ mod tests {
     use super::*;
     use crate::exports::intentdiff::plugin::parser::Guest;
     use intentumdiff_plugin_sdk::testing as t;
+    use intentumdiff_plugin_sdk::tree::SemanticNode;
 
     #[test]
     fn grammar_id_nonempty() {
@@ -453,6 +605,80 @@ mod tests {
     fn process_impl_empty_returns_valid_json() {
         let out = process_impl("");
         t::assert_valid_json(&out, "process(empty)");
+    }
+
+    fn parse(source: &str) -> SemanticNode {
+        serde_json::from_str(&process_impl(source)).unwrap()
+    }
+
+    fn labels_by_type(node: &SemanticNode, node_type: &str, out: &mut Vec<String>) {
+        if node.node_type == node_type {
+            out.push(node.label.clone());
+        }
+        for child in &node.children {
+            labels_by_type(child, node_type, out);
+        }
+    }
+
+    fn labels(source: &str, node_type: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        labels_by_type(&parse(source), node_type, &mut out);
+        out
+    }
+
+    #[test]
+    fn include_arguments_reach_the_tree() {
+        // scss-parser#4: `.x { @include m(1px + 2px); }` had no node for the include or its
+        // arguments, so `2px` -> `3px` diffed as style-only.
+        let old = ".x { @include m(1px + 2px); }\n";
+        let new = ".x { @include m(1px + 3px); }\n";
+        assert_eq!(labels(old, "include_statement"), vec!["m".to_string()]);
+        assert_eq!(labels(old, "argument"), vec!["1px + 2px".to_string()]);
+        assert_eq!(labels(new, "argument"), vec!["1px + 3px".to_string()]);
+        let argument_hash = |source: &str| {
+            let root = parse(source);
+            root.children[0].children[1].children[0].structural_hash.clone()
+        };
+        assert_ne!(argument_hash(old), argument_hash(new));
+
+        // The include is kept under the rule set that owns it, flat, wherever it is nested:
+        // in a nested rule, an `@if`, or another include's content block.
+        let nested = "@mixin q { .y { @if $a { @include n($w: 1px, 2em) { @include k; } } } }\n";
+        let root = parse(nested);
+        let mixin = &root.children[0];
+        let includes: Vec<(&str, Vec<&str>)> = mixin
+            .children
+            .iter()
+            .filter(|c| c.node_type == "include_statement")
+            .map(|c| (c.label.as_str(), c.children.iter().map(|a| a.label.as_str()).collect()))
+            .collect();
+        assert_eq!(includes, vec![("n", vec!["$w: 1px", "2em"]), ("k", vec![])]);
+        let top_level: Vec<String> = parse("@include m { @include n(1px); }\n")
+            .children
+            .iter()
+            .map(|c| c.label.clone())
+            .collect();
+        assert_eq!(top_level, vec!["m".to_string(), "n".to_string()]);
+
+        // Spacing around a keyword argument's colon is not part of its value.
+        assert_eq!(
+            labels(".x { @include m(1px, $a: 2px); }\n", "argument"),
+            labels(".x { @include m(1px,$a:2px); }\n", "argument")
+        );
+    }
+
+    #[test]
+    fn media_queries_are_labelled_by_their_prelude() {
+        // The scorecard cases filed with scss-parser#4: `@media (max-width: 300px)` was
+        // labelled "" because query nodes carry no text in the CST.
+        assert_eq!(
+            labels("@media (max-width: 300px) {\n  a {b: c}\n}\n", "media_statement"),
+            vec!["(max-width: 300px)".to_string()]
+        );
+        assert_eq!(
+            labels("@media #{\"only screen\"} and\n       #{\"(min-width: 700px)\"} { x {y: z} }\n", "media_statement"),
+            vec!["#{\"only screen\"} and #{\"(min-width: 700px)\"}".to_string()]
+        );
     }
 
     #[test]
