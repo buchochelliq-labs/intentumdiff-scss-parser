@@ -322,14 +322,34 @@ fn selector_text(node: &CstNode) -> String {
 /// `include_statement`s are harvested from inside non-semantic subtrees and kept, flat,
 /// under the nearest kept ancestor, the same place the host puts the items it rebuilds,
 /// so it recognises them and does not add a second, argument-less copy (scss-parser#4).
+///
+/// The host rebuilds only rule sets, mixins and functions. Outside them, the contents of a
+/// statement's `block` (and a `@keyframes` block list) are nobody else's, so they are
+/// converted here, as children of the statement: the rule sets inside a top-level `@media`,
+/// `@supports` or `@if`, and the declarations in a keyframe (scss-parser#6).
 fn convert(
     node: &CstNode,
     id_prefix: &str,
     memo: &mut std::collections::HashMap<usize, String>,
 ) -> Option<SemanticNode> {
+    convert_in(node, id_prefix, memo, false)
+}
+
+/// Node types whose block contents the host rebuilds from source (`enrich_style_children`).
+fn host_rebuilds_contents(node_type: &str) -> bool {
+    matches!(node_type, "rule_set" | "mixin_statement" | "function_statement")
+}
+
+fn convert_in(
+    node: &CstNode,
+    id_prefix: &str,
+    memo: &mut std::collections::HashMap<usize, String>,
+    host_rebuilt: bool,
+) -> Option<SemanticNode> {
     if TRIVIA.contains(&node.node_type.as_str()) || !is_semantic(&node.node_type) {
         return None;
     }
+    let host_rebuilt = host_rebuilt || host_rebuilds_contents(&node.node_type);
     let mut children = Vec::new();
     for (i, child) in node.children.iter().enumerate() {
         let id = format!("{}.{}", id_prefix, i);
@@ -340,16 +360,7 @@ fn convert(
             // A content block's includes are harvested by the enclosing statement.
             continue;
         }
-        match convert(child, &id, memo) {
-            Some(converted) => {
-                children.push(converted);
-                if child.node_type == "include_statement" {
-                    // Its content block's includes become its siblings.
-                    harvest_includes(child, &id, memo, &mut children);
-                }
-            }
-            None => harvest_includes(child, &id, memo, &mut children),
-        }
+        push_child(child, &id, memo, host_rebuilt, &mut children);
     }
     let hash = structural_hash_with_memo(node, memo);
     Some(
@@ -366,6 +377,38 @@ fn convert(
         .children(children)
         .build(),
     )
+}
+
+/// Convert one CST child into `out`: kept when semantic; else, outside host-rebuilt
+/// contents, a `block` / `keyframe_block_list` is looked through; else only its includes
+/// are harvested.
+fn push_child(
+    child: &CstNode,
+    id: &str,
+    memo: &mut std::collections::HashMap<usize, String>,
+    host_rebuilt: bool,
+    out: &mut Vec<SemanticNode>,
+) {
+    match convert_in(child, id, memo, host_rebuilt) {
+        Some(converted) => {
+            out.push(converted);
+            if child.node_type == "include_statement" {
+                // Its content block's includes become its siblings.
+                harvest_includes(child, id, memo, out);
+            }
+        }
+        None if !host_rebuilt
+            && matches!(child.node_type.as_str(), "block" | "keyframe_block_list") =>
+        {
+            for (j, grandchild) in child.children.iter().enumerate() {
+                if TRIVIA.contains(&grandchild.node_type.as_str()) {
+                    continue;
+                }
+                push_child(grandchild, &format!("{}.{}", id, j), memo, host_rebuilt, out);
+            }
+        }
+        None => harvest_includes(child, id, memo, out),
+    }
 }
 
 /// Every `include_statement` below a node that was not converted (trivia excepted),
@@ -665,6 +708,55 @@ mod tests {
             labels(".x { @include m(1px, $a: 2px); }\n", "argument"),
             labels(".x { @include m(1px,$a:2px); }\n", "argument")
         );
+    }
+
+    fn types_under(source: &str, parent: &str) -> Vec<(String, String)> {
+        fn find<'a>(n: &'a SemanticNode, t: &str) -> Option<&'a SemanticNode> {
+            if n.node_type == t {
+                return Some(n);
+            }
+            n.children.iter().find_map(|c| find(c, t))
+        }
+        let root: SemanticNode = serde_json::from_str(&process_impl(source)).unwrap();
+        find(&root, parent)
+            .map(|n| n.children.iter().map(|c| (c.node_type.clone(), c.label.clone())).collect())
+            .unwrap_or_default()
+    }
+
+    // buchochelliq-labs/intentumdiff-scss-parser#6: the contents of a top-level `@media`
+    // block were not in the tree (the block is not semantic and the host rebuilds only rule
+    // sets, mixins and functions), so `.a { color: red }` -> `blue` inside it was style-only.
+    #[test]
+    fn statement_blocks_outside_rule_sets_keep_their_contents() {
+        let media = "@media (min-width: 600px) {\n  .a { color: red; }\n  .b { margin: 0; }\n}\n";
+        let kids = types_under(media, "media_statement");
+        let rules: Vec<_> = kids.iter().filter(|(t, _)| t == "rule_set").collect();
+        assert_eq!(rules.len(), 2, "{kids:?}");
+        let old: SemanticNode = serde_json::from_str(&process_impl(media)).unwrap();
+        let new: SemanticNode =
+            serde_json::from_str(&process_impl(&media.replace("red", "blue"))).unwrap();
+        assert_ne!(old.structural_hash, new.structural_hash);
+
+        let supports = "@supports (display: grid) {\n  .g { display: grid; }\n}\n";
+        assert!(types_under(supports, "supports_statement").iter().any(|(t, _)| t == "rule_set"));
+
+        let frames = "@keyframes fade {\n  from { opacity: 0; }\n  to { opacity: 1; }\n}\n";
+        let blocks = types_under(frames, "keyframes_statement");
+        assert_eq!(
+            blocks.iter().filter(|(t, _)| t == "keyframe_block").count(),
+            2,
+            "{blocks:?}"
+        );
+        assert!(types_under(frames, "keyframe_block").iter().any(|(t, _)| t == "declaration"));
+    }
+
+    // Inside a rule set the host rebuilds the contents from source, so the parser must not
+    // add them too: a nested `@media` keeps no converted rule sets of its own.
+    #[test]
+    fn nested_statement_blocks_stay_for_the_host_to_rebuild() {
+        let nested = ".card {\n  @media (min-width: 600px) {\n    .a { color: red; }\n  }\n}\n";
+        let kids = types_under(nested, "media_statement");
+        assert!(!kids.iter().any(|(t, _)| t == "rule_set"), "{kids:?}");
     }
 
     #[test]
