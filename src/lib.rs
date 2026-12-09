@@ -522,6 +522,34 @@ fn attach_source_text(node: &mut CstNode, source: &str, starts: &[usize]) {
 
 use intentumdiff_plugin_sdk::ts_convert::node_to_cst;
 
+/// Deepest syntax tree the recursive conversion below will walk. The grammar nests some
+/// inputs one level per line (bare `x` lines become a left-nested `descendant_selector`
+/// chain under ERROR), so a few thousand lines would otherwise overflow the stack, which
+/// in the Wasm sandbox is a trap rather than an error. Real stylesheets nest far less.
+const MAX_TREE_DEPTH: usize = 256;
+
+/// Depth of the tree-sitter tree, measured without recursion.
+fn tree_depth(root: tree_sitter::Node<'_>) -> usize {
+    let mut cursor = root.walk();
+    let (mut depth, mut max) = (1usize, 1usize);
+    loop {
+        if cursor.goto_first_child() {
+            depth += 1;
+            max = max.max(depth);
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                return max;
+            }
+            depth -= 1;
+        }
+    }
+}
+
 fn parse_source(source: &str) -> Result<CstNode, String> {
     let mut parser = tree_sitter::Parser::new();
     let lang = tree_sitter_scss::LANGUAGE.into();
@@ -531,6 +559,12 @@ fn parse_source(source: &str) -> Result<CstNode, String> {
     let tree = parser
         .parse(source, None)
         .ok_or_else(|| "Parse failed".to_string())?;
+    let depth = tree_depth(tree.root_node());
+    if depth > MAX_TREE_DEPTH {
+        return Err(format!(
+            "SCSS syntax tree nests {depth} levels deep (limit {MAX_TREE_DEPTH})"
+        ));
+    }
     let mut cst = node_to_cst(tree.root_node(), source.as_bytes());
     attach_source_text(&mut cst, source, &line_starts(source));
     Ok(cst)
@@ -601,6 +635,33 @@ export!(ScssParser);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn compliance_process(source: &str) -> String {
+        ScssParser::process(source.to_string(), "scss".to_string(), String::new())
+    }
+
+    fn compliance_detect(filename: &str, content: &str) -> String {
+        ScssParser::detect_language(filename.to_string(), content.to_string())
+    }
+
+    intentumdiff_plugin_sdk::plugin_compliance_tests! {
+        process: compliance_process,
+        detect_fn: compliance_detect,
+        detect_cases: [
+            ("styles.scss", "", "scss"),
+            ("THEME.SASS", "", "scss"),
+            ("main.css", "", ""),
+            ("notes.txt", "", ""),
+        ],
+        grammar_id: "scss",
+        language_ids: ["scss"],
+        samples: [
+            &ScssParser::example("scss".to_string()).old,
+            &ScssParser::example("scss".to_string()).new,
+        ],
+        exported_grammar_id: ScssParser::grammar_id,
+        exported_language_ids: ScssParser::language_ids,
+    }
     use crate::exports::intentdiff::plugin::parser::Guest;
     use intentumdiff_plugin_sdk::testing as t;
     use intentumdiff_plugin_sdk::tree::SemanticNode;
@@ -777,5 +838,33 @@ mod tests {
     fn process_impl_whitespace_returns_valid_json() {
         let out = process_impl("   \n  ");
         t::assert_valid_json(&out, "process(whitespace)");
+    }
+}
+#[cfg(test)]
+mod depth_limit_tests {
+    use super::*;
+
+    #[test]
+    fn deeply_nested_input_is_an_error_not_a_stack_overflow() {
+        let out = process_impl(&"x\n".repeat(2_000));
+        let v: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+        let message = v["error"].as_str().expect("error envelope");
+        assert!(message.contains("nests"), "{message}");
+    }
+
+    #[test]
+    fn nesting_up_to_the_limit_still_parses() {
+        let out = process_impl(&"x\n".repeat(200));
+        let v: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+        assert!(v.get("error").is_none(), "{out}");
+    }
+
+    #[test]
+    fn tree_depth_counts_levels() {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&tree_sitter_scss::LANGUAGE.into()).unwrap();
+        let tree = parser.parse(".a { color: red; }", None).unwrap();
+        assert!(tree_depth(tree.root_node()) >= 4);
+        assert!(tree_depth(tree.root_node()) < 10);
     }
 }
